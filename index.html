@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BP532 nm Bandpass Filter Illustration</title>
+  <style>
+    :root { color-scheme: light dark; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+      background: #0e1116;
+      color: #e6e8eb;
+    }
+    .app {
+      max-width: 1000px;
+      margin: 24px auto;
+      padding: 16px 20px;
+    }
+    h1 {
+      margin: 0 0 8px 0;
+      font-weight: 650;
+      font-size: 22px;
+      letter-spacing: 0.2px;
+    }
+    .sub {
+      margin: 0 0 16px 0;
+      opacity: 0.8;
+      font-size: 14px;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin: 14px 0 18px 0;
+      flex-wrap: wrap;
+    }
+    .slider {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 320px;
+    }
+    input[type="range"] {
+      width: 320px;
+    }
+    .readout {
+      font-variant-numeric: tabular-nums;
+      background: #1b1f24;
+      border: 1px solid #2b3037;
+      padding: 6px 10px;
+      border-radius: 8px;
+    }
+    .legend {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      opacity: 0.85;
+      margin-top: 6px;
+    }
+    canvas {
+      width: 100%;
+      height: 280px;
+      background: #0a0d12;
+      border: 1px solid #1e242c;
+      border-radius: 12px;
+      display: block;
+    }
+    .footnote {
+      margin-top: 10px;
+      font-size: 12px;
+      opacity: 0.75;
+    }
+    a { color: #7dd3fc; text-decoration: none; }
+  </style>
+  <!-- No external libs required; everything runs client-side. -->
+  <script>
+    "use strict";
+
+    // Gaussian bandpass transmittance centered at 532 nm
+    function gaussianTransmittanceNanometers(wavelengthNm, centerNm, fwhmNm) {
+      if (fwhmNm <= 0) return 0;
+      const sigma = fwhmNm / (2 * Math.sqrt(2 * Math.log(2))); // FWHM -> sigma
+      const exponent = -0.5 * Math.pow((wavelengthNm - centerNm) / sigma, 2);
+      return Math.exp(exponent);
+    }
+
+    // Approximate wavelength (nm) -> sRGB using a common piecewise approximation.
+    // Based on algorithms popularized by Dan Bruton and others; returns linear RGB in [0,1].
+    function wavelengthToLinearSrgb(wavelengthNm) {
+      let r = 0, g = 0, b = 0;
+      const w = wavelengthNm;
+      let attenuation = 1.0;
+
+      if (w >= 380 && w < 440) {
+        r = -(w - 440) / (440 - 380);
+        g = 0.0;
+        b = 1.0;
+      } else if (w >= 440 && w < 490) {
+        r = 0.0;
+        g = (w - 440) / (490 - 440);
+        b = 1.0;
+      } else if (w >= 490 && w < 510) {
+        r = 0.0;
+        g = 1.0;
+        b = -(w - 510) / (510 - 490);
+      } else if (w >= 510 && w < 580) {
+        r = (w - 510) / (580 - 510);
+        g = 1.0;
+        b = 0.0;
+      } else if (w >= 580 && w < 645) {
+        r = 1.0;
+        g = -(w - 645) / (645 - 580);
+        b = 0.0;
+      } else if (w >= 645 && w <= 780) {
+        r = 1.0;
+        g = 0.0;
+        b = 0.0;
+      }
+
+      // Attenuation near vision limits
+      if (w > 700 && w <= 780) {
+        attenuation = 0.3 + 0.7 * (780 - w) / (780 - 700);
+      } else if (w >= 380 && w < 420) {
+        attenuation = 0.3 + 0.7 * (w - 380) / (420 - 380);
+      }
+
+      r *= attenuation; g *= attenuation; b *= attenuation;
+
+      // The above values are roughly linear. Clamp to [0,1].
+      r = Math.max(0, Math.min(1, r));
+      g = Math.max(0, Math.min(1, g));
+      b = Math.max(0, Math.min(1, b));
+      return { r, g, b };
+    }
+
+    // Convert linear RGB [0,1] to display sRGB [0,255]
+    function linearToSrgb8(linear) {
+      const comp = (x) => {
+        // Apply sRGB gamma curve
+        const y = x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1.0 / 2.4) - 0.055;
+        return Math.round(Math.max(0, Math.min(1, y)) * 255);
+      };
+      return { r: comp(linear.r), g: comp(linear.g), b: comp(linear.b) };
+    }
+
+    // Mix spectral colors weighted by transmittance to obtain an overall beam color.
+    function computeOutputColorAndTransmission(centerNm, fwhmNm) {
+      const start = 380, end = 780, step = 2;
+      let sumWeight = 0;
+      let sumR = 0, sumG = 0, sumB = 0;
+      let sumTransmission = 0;
+      const uniformWhitePerWavelength = 1.0; // flat spectrum for the demo
+
+      for (let wl = start; wl <= end; wl += step) {
+        const t = gaussianTransmittanceNanometers(wl, centerNm, fwhmNm);
+        const rgb = wavelengthToLinearSrgb(wl);
+        // weight by transmittance and source spectrum
+        const weight = t * uniformWhitePerWavelength;
+        sumR += rgb.r * weight;
+        sumG += rgb.g * weight;
+        sumB += rgb.b * weight;
+        sumWeight += weight;
+        sumTransmission += t;
+      }
+
+      // Normalize color by total weight to get chromaticity; keep brightness separate
+      let outR = 0, outG = 0, outB = 0;
+      if (sumWeight > 1e-9) {
+        outR = sumR / sumWeight;
+        outG = sumG / sumWeight;
+        outB = sumB / sumWeight;
+      }
+
+      const meanTransmission = sumTransmission / (((end - start) / step) + 1);
+      return { linearRgb: { r: outR, g: outG, b: outB }, meanTransmission };
+    }
+
+    function drawIllustration(ctx, deviceWidth, deviceHeight, fwhmNm) {
+      ctx.clearRect(0, 0, deviceWidth, deviceHeight);
+
+      // Layout
+      const margin = 24;
+      const beamY = Math.floor(deviceHeight * 0.52);
+      const beamThickness = Math.max(14, Math.floor(deviceHeight * 0.10));
+      const leftX = margin;
+      const rightX = deviceWidth - margin;
+      const filterWidth = 28 * (deviceWidth / 1000);
+      const filterX = Math.floor(deviceWidth * 0.48);
+
+      // Background grid subtle
+      const gradBg = ctx.createLinearGradient(0, 0, 0, deviceHeight);
+      gradBg.addColorStop(0, "#0a0d12");
+      gradBg.addColorStop(1, "#0f141b");
+      ctx.fillStyle = gradBg;
+      ctx.fillRect(0, 0, deviceWidth, deviceHeight);
+
+      // Input white beam
+      ctx.save();
+      const inGrad = ctx.createLinearGradient(leftX, beamY - beamThickness, leftX, beamY + beamThickness);
+      inGrad.addColorStop(0, "rgba(255,255,255,0.65)");
+      inGrad.addColorStop(0.5, "rgba(255,255,255,0.95)");
+      inGrad.addColorStop(1, "rgba(255,255,255,0.65)");
+      ctx.fillStyle = inGrad;
+      ctx.shadowColor = "rgba(255,255,255,0.35)";
+      ctx.shadowBlur = 18;
+      ctx.fillRect(leftX, beamY - beamThickness, filterX - leftX, beamThickness * 2);
+      ctx.restore();
+
+      // Filter slab (BP532 nm)
+      ctx.save();
+      const filterGrad = ctx.createLinearGradient(filterX, 0, filterX + filterWidth, 0);
+      filterGrad.addColorStop(0, "rgba(30, 180, 120, 0.15)");
+      filterGrad.addColorStop(0.5, "rgba(0, 170, 85, 0.28)");
+      filterGrad.addColorStop(1, "rgba(30, 180, 120, 0.15)");
+      ctx.fillStyle = filterGrad;
+      ctx.strokeStyle = "#2bbd7f";
+      ctx.lineWidth = 2;
+      ctx.fillRect(filterX, beamY - beamThickness * 1.4, filterWidth, beamThickness * 2.8);
+      ctx.strokeRect(filterX + 0.5, beamY - beamThickness * 1.4 + 0.5, filterWidth - 1, beamThickness * 2.8 - 1);
+
+      // Label
+      ctx.font = `${Math.max(12, Math.floor(deviceHeight * 0.05))}px ui-sans-serif, system-ui`;
+      ctx.fillStyle = "#a7f3d0";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillText("BP532 nm filter", filterX + filterWidth / 2, beamY - beamThickness * 1.6);
+      ctx.restore();
+
+      // Compute output color and intensity
+      const centerNm = 532;
+      const { linearRgb, meanTransmission } = computeOutputColorAndTransmission(centerNm, fwhmNm);
+      const srgb = linearToSrgb8(linearRgb);
+
+      // Map transmission to opacity for beam brightness
+      const minOpacity = 0.08;
+      const maxOpacity = 0.95;
+      const opacity = Math.max(minOpacity, Math.min(maxOpacity, meanTransmission * 1.3));
+
+      // Output beam
+      ctx.save();
+      const color = `rgba(${srgb.r}, ${srgb.g}, ${srgb.b}, ${opacity.toFixed(3)})`;
+      const outGrad = ctx.createLinearGradient(filterX + filterWidth, beamY - beamThickness, filterX + filterWidth, beamY + beamThickness);
+      outGrad.addColorStop(0, color);
+      outGrad.addColorStop(0.5, color.replace(/, [0-9.]+\)/, ", 1)"));
+      outGrad.addColorStop(1, color);
+      ctx.fillStyle = outGrad;
+      ctx.shadowColor = `rgba(${srgb.r}, ${srgb.g}, ${srgb.b}, ${Math.min(1, opacity + 0.1).toFixed(3)})`;
+      ctx.shadowBlur = 18;
+      ctx.fillRect(filterX + filterWidth, beamY - beamThickness, rightX - (filterX + filterWidth), beamThickness * 2);
+      ctx.restore();
+
+      // Legends
+      ctx.save();
+      ctx.font = `${Math.max(11, Math.floor(deviceHeight * 0.042))}px ui-sans-serif, system-ui`;
+      ctx.fillStyle = "#aab3be";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "top";
+      ctx.fillText("White light", leftX, Math.max(6, beamY - beamThickness - 30));
+      ctx.textAlign = "right";
+      ctx.fillText("Output light", rightX, Math.max(6, beamY - beamThickness - 30));
+      ctx.restore();
+
+      // Transmission readout bar below output beam (small visual cue)
+      const barWidth = Math.max(80, Math.min(200, (rightX - (filterX + filterWidth)) * 0.35));
+      const barHeight = 6;
+      const barX = rightX - barWidth;
+      const barY = beamY + beamThickness + 12;
+      ctx.save();
+      ctx.fillStyle = "#222933";
+      ctx.fillRect(barX, barY, barWidth, barHeight);
+      ctx.fillStyle = `rgba(${srgb.r}, ${srgb.g}, ${srgb.b}, 0.9)`;
+      ctx.fillRect(barX, barY, barWidth * Math.max(0, Math.min(1, meanTransmission)), barHeight);
+      ctx.restore();
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      const canvas = document.getElementById("view");
+      const ctx = canvas.getContext("2d");
+      const slider = document.getElementById("fwhm");
+      const readout = document.getElementById("fwhmVal");
+
+      function resizeCanvasToDisplaySize() {
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+        const cssWidth = canvas.clientWidth;
+        const cssHeight = canvas.clientHeight;
+        const deviceWidth = Math.floor(cssWidth * dpr);
+        const deviceHeight = Math.floor(cssHeight * dpr);
+        if (canvas.width !== deviceWidth || canvas.height !== deviceHeight) {
+          canvas.width = deviceWidth;
+          canvas.height = deviceHeight;
+        }
+        return { deviceWidth, deviceHeight };
+      }
+
+      function render() {
+        const fwhmNm = parseFloat(slider.value);
+        readout.textContent = `${fwhmNm.toFixed(0)} nm`;
+        const { deviceWidth, deviceHeight } = resizeCanvasToDisplaySize();
+        ctx.save();
+        ctx.scale(window.devicePixelRatio || 1, window.devicePixelRatio || 1);
+        drawIllustration(ctx, deviceWidth / (window.devicePixelRatio || 1), deviceHeight / (window.devicePixelRatio || 1), fwhmNm);
+        ctx.restore();
+      }
+
+      slider.addEventListener("input", render);
+      window.addEventListener("resize", render);
+      render();
+    });
+  </script>
+</head>
+<body>
+  <div class="app">
+    <h1>BP532 nm Bandpass Filter</h1>
+    <div class="sub">Side-view illustration: white light passes through a 532 nm bandpass filter; the output beam color and brightness depend on the filter bandwidth (FWHM).</div>
+    <div class="controls">
+      <div class="slider">
+        <label for="fwhm">FWHM (bandwidth):</label>
+        <input id="fwhm" type="range" min="5" max="200" step="1" value="30" />
+        <span class="readout" id="fwhmVal">30 nm</span>
+      </div>
+    </div>
+    <canvas id="view" width="900" height="280"></canvas>
+    <div class="legend">
+      <span>Input</span>
+      <span>Filter</span>
+      <span>Output</span>
+    </div>
+    <div class="footnote">Tip: Narrow FWHM passes a thinner green band (dimmer output); wider FWHM passes more wavelengths (brighter, slightly broader hue).</div>
+  </div>
+</body>
+</html>
+
+
